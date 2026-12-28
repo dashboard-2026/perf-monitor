@@ -8,6 +8,7 @@
 const ECOS_KEY  = process.env.ECOS_API_KEY;
 const REB_KEY    = process.env.REB_API_KEY;
 const KOSIS_KEY  = process.env.KOSIS_API_KEY;
+const DATA_GO_KR_KEY = process.env.DATA_GO_KR_KEY; // 공공데이터포털(국토부 실거래가) — 없으면 이 항목만 건너뜀
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_KEY;
 
@@ -267,6 +268,61 @@ async function fetchKosisStat(stat){
   };
 }
 
+// ── 국토부 실거래가: 아파트 전월세 거래량 ─────────────────────
+// 시군구별 월 거래건수(totalCount)를 합산. 계약 후 30일 내 신고라서 2개월 전 달까지를 확정치로 사용
+const RENT_AREAS = [
+  // 서울 25개 구
+  '11110','11140','11170','11200','11215','11230','11260','11290','11305','11320','11350','11380','11410','11440','11470','11500','11530','11545','11560','11590','11620','11650','11680','11710','11740',
+  // 부산 16개 구·군
+  '26110','26140','26170','26200','26230','26260','26290','26320','26350','26380','26410','26440','26470','26500','26530','26710',
+  // 대구 9개 구·군
+  '27110','27140','27170','27200','27230','27260','27290','27710','27720',
+  // 대전 5개 구
+  '30110','30140','30170','30200','30230',
+];
+async function rentCount(area, ym){
+  const key = DATA_GO_KR_KEY.includes('%') ? DATA_GO_KR_KEY : encodeURIComponent(DATA_GO_KR_KEY);
+  const url = `https://apis.data.go.kr/1613000/RTMSDataSvcAptRent/getRTMSDataSvcAptRent?serviceKey=${key}&LAWD_CD=${area}&DEAL_YMD=${ym}&pageNo=1&numOfRows=1`;
+  let last;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      const text = await res.text();
+      const m = text.match(/<totalCount>\s*(\d+)\s*<\/totalCount>/) || text.match(/"totalCount"\s*:\s*"?(\d+)/);
+      if (m) return parseInt(m[1], 10);
+      const msg = text.match(/<returnAuthMsg>([^<]*)|<resultMsg>([^<]*)/);
+      last = new Error(`국토부 HTTP ${res.status} ${(msg && (msg[1] || msg[2])) || ''}`.trim());
+      if (res.status === 401 || res.status === 403) break;
+    } catch(e) { last = e; }
+    await sleep(1000 * (i + 1));
+  }
+  throw last;
+}
+async function fetchRentVolume(){
+  const now = new Date(Date.now() + 9*3600*1000);
+  const ymAt = back => { const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1)); return d.toISOString().slice(0,7).replace('-',''); };
+  const months = []; for (let b = 14; b >= 2; b--) months.push(ymAt(b)); // 최근 13개월
+  // 이미 모아둔 과거 월은 재사용하고 최근 2개월만 다시 집계 (첫 실행만 13개월 전체)
+  const prev = await sbGetMarket('market:rent_volume');
+  const old = {}; (prev?.series || []).forEach(p => { old[p.t] = p.v; });
+  const series = [];
+  for (const ym of months) {
+    if (old[ym] !== undefined && ym < months[months.length-2]) { series.push({ t:ym, v:old[ym] }); continue; }
+    let sum = 0;
+    for (let i = 0; i < RENT_AREAS.length; i += 5) { // 5개씩 동시 호출
+      const part = await Promise.all(RENT_AREAS.slice(i, i+5).map(a => rentCount(a, ym)));
+      sum += part.reduce((x,y) => x+y, 0);
+      await sleep(100);
+    }
+    series.push({ t:ym, v:sum });
+  }
+  const last = series[series.length-1], pm = series[series.length-2], py = series[0];
+  if (!last.v) throw new Error('국토부: 거래량 0건(응답 확인 필요)');
+  const pct = b => b && b.v ? +(((last.v - b.v) / b.v) * 100).toFixed(1) : null;
+  return { id:'rent_volume', name:'아파트 전월세 거래량(4대 도시)', unit:'건', kind:'snapshot',
+    value:last.v, asOf:last.t, momChange:last.v-pm.v, momPct:pct(pm), yoyChange:last.v-py.v, yoyPct:pct(py), series };
+}
+
 // ── Supabase 저장 ────────────────────────────────────────────
 async function saveToSupabase(id, payload){
   const res = await fetch(`${SUPABASE_URL}/rest/v1/market_stats`, {
@@ -369,6 +425,21 @@ async function updateSnapshotIndex(){
       fail++;
     }
     await sleep(500);
+  }
+
+  if (DATA_GO_KR_KEY) {
+    try {
+      process.stdout.write('[국토부] 아파트 전월세 거래량...');
+      const result = await fetchRentVolume();
+      await saveWithSnapshot('rent_volume', { ...result, source:'molit', updatedAt });
+      console.log(` ✅ ${result.value.toLocaleString()}${result.unit} (${result.asOf})`);
+      ok++;
+    } catch(e) {
+      console.log(` ❌ ${e.message.slice(0,200)}`);
+      fail++;
+    }
+  } else {
+    console.log('[국토부] 아파트 전월세 거래량: DATA_GO_KR_KEY 없음 → 건너뜀');
   }
 
   try { await updateSnapshotIndex(); } catch(e){ console.log(`스냅샷 목록 갱신 실패: ${e.message.slice(0,200)}`); }
