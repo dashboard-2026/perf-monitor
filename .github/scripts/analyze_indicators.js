@@ -9,7 +9,14 @@
  *  - 지난주 분석 결과를 프롬프트에 포함 → 전주 대비 변화 추이(trend) 반영
  *  - 지표당 뉴스 최대 8건으로 확대
  *
- * 예상 API 사용량(주 1회 실행 기준): 네이버 뉴스 약 72회(한도 25,000/일),
+ * v4 개선사항 ('26.12 — 요금 절감 + 1차 자료 보강):
+ *  - 검색 조사는 지표별(18회)이 아니라 주제별(8개 묶음)로 1회만 실행하고 결과를 공유
+ *  - 새 정책 보도자료가 없는 주제는 지난 조사 결과를 재사용 (최소 2주에 1회는 새로 조사)
+ *  - 최종 정리는 저가 모델 사용, '생각' 수준 최소화, 실행 로그에 토큰·예상요금 표시
+ *  - 국토교통부 보도자료(정책브리핑), 아파트 전월세 거래량(실거래가)을 분석 근거로 추가
+ *  - '26.11 기관장 지표 개편(P-01·P-03 상품 추가) 반영
+ *
+ * (v3 기준) 예상 API 사용량(주 1회 실행 기준): 네이버 뉴스 약 72회(한도 25,000/일),
  *   Gemini 18~36회(1회 실패 시 재시도 포함, 한도 1500/일)
  */
 
@@ -26,14 +33,14 @@ const MAX_NEWS_PER_INDICATOR     = 8; // 최종 병합 후 남길 뉴스 개수
 // ── 분석 대상 18개 지표 + 검색 키워드 (중요도순으로 나열, 앞 3개가 개별 검색됨) ──
 const INDICATORS = [
   { ws:'ceo', code:'P-01', name:'주택사업금융보증 실적',
-    keywords:['건설공사비 지수', '부동산 PF', '주택 공급대책', '정비사업 활성화'],
-    desc:'주택사업 PF·정비사업 등에 대한 금융보증 공급액(억원). 건설경기·PF시장·주택공급 정책이 활발할수록 실적 증가. 많을수록 좋음.' },
+    keywords:['부동산 PF 보증', '주택 공급대책', '정비사업 활성화', '건설공사비 지수'],
+    desc:'주택사업금융보증 공급액(억원). 구성상품은 PF·임대리츠PF·후분양대출·기금건설자금대출·임대주택매입자금보증(8·13 부동산대책 PF보증 공급목표 연계)과 정비사업자금대출·리모델링자금보증. 건설경기·PF시장·주택공급 정책이 활발할수록 실적 증가. 많을수록 좋음.' },
   { ws:'ceo', code:'P-02', name:'공공지원임대주택 지원 실적',
     keywords:['공공지원 민간임대', '임대주택 공급대책', '민간임대주택 활성화', '임대리츠'],
     desc:'공공지원 민간임대주택 보증 지원 실적(호). 임대주택 공급 정책·착공이 늘수록 실적 증가. 많을수록 좋음.' },
   { ws:'ceo', code:'P-03', name:'서민 주거안정 보증실적',
-    keywords:['전세보증금 반환보증', '전세사기 대책', '전월세 거래량', '임차인 보호'],
-    desc:'전세보증금 반환보증 등 서민 주거안정 보증 공급액(억원). 전세거래·전세수요·관련 정책이 많을수록 실적 증가. 많을수록 좋음.' },
+    keywords:['전세보증금 반환보증', '전세사기 대책', '전월세 거래량', '전세임대주택'],
+    desc:'서민 주거안정 보증 공급액(억원). 구성상품은 전세자금대출특약·전세보증금반환·주택임차자금·개인 및 법인 임대보증금보증과 전세임대주택 전세보증금반환보증(신규). 전세거래·전세수요·관련 정책이 많을수록 실적 증가. 많을수록 좋음.' },
   { ws:'ceo', code:'P-04', name:'전세보증 이행기한 준수도',
     keywords:['전세가격지수', '전세사기 피해 결정', '대위변제', '역전세'],
     desc:'전세보증 사고 발생 시 이행기한 준수율(%). 현재 높은 수준에서 안정적으로 유지되고 있는 지표로, 통상적인 여건에서는 준수도가 잘 유지됨. 전세사고·대위변제가 급격히 늘어나는 경우에 한해 하락 압력이 발생할 수 있음. 높을수록 좋음.' },
@@ -82,9 +89,47 @@ const INDICATORS = [
     desc:'도시재생(뉴딜리츠·씨앗융자 등) 지원 실적(백만원). 도시재생 사업·융자가 활발할수록 실적 증가. 많을수록 좋음.' },
 ];
 
+// ── 모델 설정 ───────────────────────────────────────────────────
+// 앞에서부터 시도하고, 실패(모델 종료·과부하 등)하면 다음 모델로 자동 전환
+// price: 100만 토큰당 달러 [입력, 출력] — 로그의 예상요금 계산용 ('27.1.1 이후 단가)
+const SEARCH_MODELS = [
+  { id:'gemini-3.8-flash',      thinking:'low',     price:[1.50, 7.50] },
+  { id:'gemini-3.5-flash-lite', thinking:'minimal', price:[0.30, 2.50] },
+];
+const JSON_MODELS = [
+  { id:'gemini-3.1-flash-lite', thinking:'minimal', price:[0.25, 1.50] }, // '27.5월 이후 종료 예정 → 아래 모델로 자동 전환
+  { id:'gemini-3.5-flash-lite', thinking:'minimal', price:[0.30, 2.50] },
+];
+const KRW_PER_USD = 1450; // 예상요금 환산용(참고값)
+
+// ── 검색 조사 주제 묶음 ─────────────────────────────────────────
+// press: 국토부 보도자료 제목·본문에 이 단어가 있으면 "정책 변화 있음"으로 보고 새로 검색
+const RESEARCH_MAX_AGE_DAYS = 13; // 마지막 조사 후 이 기간이 지나면 무조건 새로 검색
+const TOPICS = [
+  { id:'jeonse', title:'전월세 시장과 임차인 보호(전세보증금 반환보증, 전세사기 대책, 전월세 거래량, 전세임대)', members:['ceo:P-03','inst:1-1'],
+    press:['전세','전월세','임차인','임대차','보증금'] },
+  { id:'accident', title:'전세보증 사고·대위변제, 전세가격·전세가율·역전세 동향', members:['ceo:P-04','ceo:P-05-1','inst:2-2','inst:3-3'],
+    press:['전세사기','보증사고','대위변제','전세가율','전세가격','역전세'] },
+  { id:'supply', title:'부동산 PF·주택공급 대책·착공·분양·인허가·공사비 동향', members:['ceo:P-01','inst:1-2'],
+    press:['PF','프로젝트파이낸싱','주택공급','주택 공급','공급대책','착공','인허가','공사비'] },
+  { id:'rental', title:'공공지원 민간임대·임대리츠·공공임대 공급 정책과 실적', members:['ceo:P-02','inst:6'],
+    press:['민간임대','공공임대','임대주택','임대리츠','리츠'] },
+  { id:'auction', title:'주택 경매 낙찰가율·낙찰률·물량, 구상채권 회수, 매입임대 여건', members:['ceo:P-05-2','inst:4-2','inst:5'],
+    press:['경매','매입임대','든든전세','공매'] },
+  { id:'urban', title:'도시재생·가로주택 등 소규모정비·노후계획도시·노후산단 정책', members:['ceo:P-09','inst:8-1'],
+    press:['도시재생','소규모','가로주택','노후계획도시','산업단지','정비사업'] },
+  { id:'builder', title:'미분양·건설사 부도 및 법정관리·입주율·PF 부실 사업장 동향', members:['inst:2-1','inst:4-1'],
+    press:['미분양','부도','법정관리','건설사','건설업','입주'] },
+  { id:'loan', title:'주택 정책대출·기금대출 한도, 가계대출 관리, 전세자금대출 규제', members:['inst:7'],
+    press:['디딤돌','버팀목','정책대출','기금대출','주택도시기금','신생아 특례','가계대출'] },
+];
+const topicOf = (ws, code) => TOPICS.find(t => t.members.includes(`${ws}:${code}`));
+
 // ── 사용량 카운터 (실행 로그용) ──────────────────────────────────
 let searchCallCount = 0;
 let geminiCallCount = 0;
+let costUsd = 0;
+const tokenUse = {}; // 모델별 { calls, in, out, think }
 
 function sleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
 
@@ -110,11 +155,13 @@ async function naverNewsQuery(keyword, sort){
   const oneMonthAgo = Date.now() - 30*24*60*60*1000;
   return data.items
     .filter(i => new Date(i.pubDate).getTime() >= oneMonthAgo)
-    .map(i=>({ title:stripHtml(i.title), snippet:stripHtml(i.description), link:i.originallink||i.link, keyword }));
+    .map(i=>({ title:stripHtml(i.title), snippet:stripHtml(i.description), link:i.originallink||i.link, date:new Date(i.pubDate), keyword }));
 }
 
 // 키워드 1개를 최신순(date) + 관련도순(sim) 두 번 검색해 병합 (최근 1개월 이내)
+const newsCache = {}; // 같은 키워드는 한 번만 검색
 async function searchNewsForKeyword(keyword){
+  if (newsCache[keyword]) return newsCache[keyword];
   const [byDate, bySim] = await Promise.all([
     naverNewsQuery(keyword, 'date'),
     naverNewsQuery(keyword, 'sim'),
@@ -125,7 +172,61 @@ async function searchNewsForKeyword(keyword){
   for (const it of [...byDate, ...bySim]) {
     if (!seen.has(it.link)) { seen.add(it.link); merged.push(it); }
   }
+  newsCache[keyword] = merged;
   return merged;
+}
+
+// ── 국토교통부 보도자료 수집 ─────────────────────────────────────
+// 정책브리핑 RSS → 국토부 RSS → (둘 다 막히면) 네이버 검색 중 정부 사이트 원문만 선별
+const PRESS_FEEDS = [
+  'https://www.korea.kr/rss/dept_molit.xml',
+  'https://www.molit.go.kr/dev/board/board_rss.jsp?rss_id=NEWS',
+];
+function xmlText(block, tag){
+  const m = block.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, 'i'));
+  if (!m) return '';
+  const raw = m[1].replace(/<!\[CDATA\[|\]\]>/g, '');
+  return stripHtml(stripHtml(raw)).replace(/&nbsp;|&#160;/g,' ').replace(/&#39;|&apos;/g,"'").replace(/\s+/g,' ').trim();
+}
+function parseRss(xml){
+  return (xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || []).map(b => ({
+    title: xmlText(b,'title'), link: xmlText(b,'link'), snippet: xmlText(b,'description').slice(0,300),
+    date: new Date(xmlText(b,'pubDate') || xmlText(b,'dc:date')),
+  })).filter(i => i.title && !isNaN(i.date.getTime()));
+}
+async function fetchPress(){
+  const since = Date.now() - 14*24*60*60*1000; // 최근 2주
+  for (const url of PRESS_FEEDS) {
+    try {
+      const res = await fetch(url, { headers:{ 'User-Agent':'Mozilla/5.0 (compatible; RSS reader)' }, signal: AbortSignal.timeout(20000) });
+      if (!res.ok) throw new Error('HTTP '+res.status);
+      const buf = await res.arrayBuffer();
+      let xml = new TextDecoder('utf-8').decode(buf);
+      if (/encoding=["']euc-kr/i.test(xml.slice(0,200))) xml = new TextDecoder('euc-kr').decode(buf);
+      const items = parseRss(xml);
+      if (items.length === 0) throw new Error('보도자료 항목 없음');
+      const recent = items.filter(i => i.date.getTime() >= since);
+      console.log(`국토부 보도자료: ${recent.length}건 (최근 2주, ${new URL(url).host})`);
+      return recent;
+    } catch(e) { console.log(`   (보도자료 수집 실패: ${new URL(url).host} - ${e.message.slice(0,80)})`); }
+  }
+  try {
+    const seen = new Set(), out = [];
+    for (const q of ['국토교통부 보도자료 주택', '국토교통부 전세 대책', '국토교통부 주택공급']) {
+      for (const n of await searchNewsForKeyword(q)) {
+        if (/(korea\.kr|molit\.go\.kr)/.test(n.link) && n.date && n.date.getTime() >= since && !seen.has(n.link)) { seen.add(n.link); out.push(n); }
+      }
+      await sleep(300);
+    }
+    if (out.length) { console.log(`국토부 보도자료: ${out.length}건 (네이버 검색 경유)`); return out; }
+  } catch(e) {}
+  console.log('국토부 보도자료: 수집 못함 → 이번 주는 모든 주제를 새로 검색');
+  return null;
+}
+function pressForTopic(press, topic){
+  if (!press) return [];
+  return press.filter(p => topic.press.some(k => `${p.title} ${p.snippet}`.includes(k)))
+    .sort((a,b) => b.date - a.date);
 }
 
 // 상위 N개 키워드를 개별 검색 후 링크 기준 중복제거하여 병합
@@ -196,10 +297,17 @@ function calcAch(actual, target, direction){
 
 async function loadPerfContext(){
   const ctx = {};
-  const year = new Date().getFullYear();
+  const year = parseInt(RUN_DATE.slice(0,4), 10);
   for (const ws of ['ceo','inst']) {
     const indicators = await sbGet('perf_meta', `${ws}:meta:indicators`);
-    const data = await sbGet('perf_data', `${ws}:data:${year}`);
+    let data = await sbGet('perf_data', `${ws}:data:${year}`);
+    // 연초에 올해 실적이 아직 없으면 작년 실적을 근거로 사용
+    const hasActual = d => !!d && Object.values(d).some(r => r && r.actual && Object.values(r.actual).some(v => v !== null && v !== undefined && v !== ''));
+    let prevYear = false;
+    if (!hasActual(data)) {
+      const last = await sbGet('perf_data', `${ws}:data:${year-1}`);
+      if (hasActual(last)) { data = last; prevYear = true; console.log(`   [진단] ${ws}: ${year}년 실적이 아직 없어 ${year-1}년 실적 사용`); }
+    }
     // 진단: 데이터 로딩 상태 (수치 없이 존재 여부·개수만)
     console.log(`   [진단] ${ws}: 지표정보 ${Array.isArray(indicators) ? indicators.length+'개' : '없음('+typeof indicators+')'}, 실적데이터 ${data ? '있음('+Object.keys(data).length+'코드)' : '없음'}`);
     if (!indicators) continue;
@@ -219,6 +327,7 @@ async function loadPerfContext(){
         }
         if (actual !== null && annualTarget) {
           entry.achRate = calcAch(actual, annualTarget, ind.direction); // 상향/하향 반영
+          if (prevYear) entry.achYear = year - 1;
           cntActual++;
         }
         const hasLastYearActual = ind.lastYearActual !== null && ind.lastYearActual !== undefined;
@@ -248,7 +357,7 @@ async function loadPerfContext(){
 
 // 시장지표 로딩 (금리·가격지수 최신값 + 추세)
 async function loadMarketContext(){
-  const ids = ['base_rate','cd_rate','mortgage_rate','jeonse_loan','sale_index','jeonse_index','housing_permit','unsold_housing'];
+  const ids = ['base_rate','cd_rate','mortgage_rate','jeonse_loan','sale_index','jeonse_index','housing_permit','unsold_housing','rent_volume'];
   const out = {};
   for (const id of ids) {
     const p = await sbGet('market_stats', `market:${id}`);
@@ -257,45 +366,105 @@ async function loadMarketContext(){
   return out;
 }
 
-// Gemini 호출 1회 시도 (내부용, 재시도는 analyzeWithGemini에서 처리)
-// [1단계] 검색 그라운딩을 켜고 자유 서술형 조사 결과를 받음 (JSON 아님)
-async function callGeminiSearch(prompt){
-  geminiCallCount++;
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=${GEMINI_API_KEY}`,{
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({
-      contents:[{parts:[{text:prompt}]}],
-      tools:[{ google_search:{} }],
-      generationConfig:{temperature:0.3, maxOutputTokens:2000}
-    })
-  });
-  if(!res.ok) throw new Error('Gemini(검색): '+await res.text());
-  const data = await res.json();
-  const text = data.candidates?.[0]?.content?.parts?.map(p=>p.text).filter(Boolean).join('\n') || '';
-  return text.trim();
+// Gemini 공통 호출: 모델 목록을 순서대로 시도, 토큰 사용량·예상요금 누적
+async function callGemini(models, prompt, { search=false, json=false, maxOutputTokens=4000 } = {}){
+  let lastErr;
+  for (const m of models) {
+    try {
+      const body = {
+        contents:[{ parts:[{ text:prompt }] }],
+        generationConfig:{ temperature:0.3, maxOutputTokens, thinkingConfig:{ thinkingLevel:m.thinking } },
+      };
+      if (search) body.tools = [{ google_search:{} }];
+      if (json) body.generationConfig.responseMimeType = 'application/json';
+      geminiCallCount++;
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m.id}:generateContent`,{
+        method:'POST', headers:{ 'Content-Type':'application/json', 'x-goog-api-key':GEMINI_API_KEY }, body: JSON.stringify(body)
+      });
+      if (!res.ok) throw new Error(`Gemini ${m.id} HTTP ${res.status}: ${(await res.text()).slice(0,200)}`);
+      const data = await res.json();
+      const u = data.usageMetadata || {};
+      const tIn = u.promptTokenCount || 0, tOut = u.candidatesTokenCount || 0, tThink = u.thoughtsTokenCount || 0;
+      const t = tokenUse[m.id] = tokenUse[m.id] || { calls:0, in:0, out:0, think:0 };
+      t.calls++; t.in += tIn; t.out += tOut; t.think += tThink;
+      costUsd += (tIn*m.price[0] + (tOut+tThink)*m.price[1]) / 1e6;
+      const cand = data.candidates?.[0];
+      const text = (cand?.content?.parts || []).filter(p => !p.thought).map(p => p.text).filter(Boolean).join('\n').trim();
+      if (!text) throw new Error(`Gemini ${m.id} 빈 응답 (finishReason: ${cand?.finishReason || '알수없음'})`);
+      if (cand?.finishReason === 'MAX_TOKENS') console.log(`   (주의: ${m.id} 응답이 길이 제한으로 잘림)`);
+      return text;
+    } catch(e) {
+      lastErr = e;
+      if (m !== models[models.length-1]) console.log(`   (${e.message.slice(0,120)} → 다음 모델로 전환)`);
+    }
+  }
+  throw lastErr;
 }
 
-// [2단계] 그라운딩 없이 JSON만 정리 (기존 방식)
-async function callGeminiOnce(prompt){
-  geminiCallCount++;
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=${GEMINI_API_KEY}`,{
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({ contents:[{parts:[{text:prompt}]}], generationConfig:{temperature:0.3,maxOutputTokens:3000} })
-  });
-  if(!res.ok) throw new Error('Gemini: '+await res.text());
-  const data = await res.json();
-  const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+function parseJson(text){
   const m = text.match(/\{[\s\S]*\}/);
-  if(!m) throw new Error('JSON 파싱 실패 - 원문(앞 500자): ' + (text.slice(0,500) || '(빈 응답, finishReason: ' + (data.candidates?.[0]?.finishReason || '알수없음') + ')'));
-  return JSON.parse(m[0]);
+  if (!m) throw new Error('JSON 파싱 실패 - 원문(앞 300자): ' + text.slice(0,300));
+  const o = JSON.parse(m[0]);
+  if (!o.summary || !Array.isArray(o.factors)) throw new Error('JSON 형식 불완전(summary/factors 없음)');
+  return o;
+}
+
+// [1단계] 주제별 검색 조사 — 새 보도자료가 있거나 마지막 조사가 오래된 주제만 새로 검색
+async function runResearch(press){
+  const out = {};
+  let searched = 0, reused = 0;
+  for (const topic of TOPICS) {
+    const key = `sys:env:_research_${topic.id}`;
+    const prev = await sbGet('env_analysis', key);
+    const related = pressForTopic(press, topic);
+    const prevAt = prev?.researchedAt ? new Date(prev.researchedAt).getTime() : 0;
+    const fresh = prevAt && prev.text && (Date.now() - prevAt) < RESEARCH_MAX_AGE_DAYS*24*60*60*1000;
+    // 날짜만 있는 보도자료(시각 00:00)를 놓치지 않도록 하루 여유를 두고, 이미 반영한 자료는 링크로 제외
+    const known = new Set(prev?.pressLinks || []);
+    const hasNew = related.some(p => p.date.getTime() > prevAt - 24*60*60*1000 && !known.has(p.link));
+    if (press && fresh && !hasNew) {
+      out[topic.id] = prev; reused++;
+      console.log(`[조사] ${topic.id}: 새 정책자료 없음 → ${kstDate(prevAt)} 조사 결과 재사용`);
+      continue;
+    }
+    const pressText = related.slice(0,5).map(p => `- (${kstDate(p.date)}) ${p.title}: ${p.snippet.slice(0,150)}`).join('\n') || '(최근 2주 관련 보도자료 없음)';
+    const names = topic.members.map(k => INDICATORS.find(i => `${i.ws}:${i.code}` === k)?.name).filter(Boolean).join(', ');
+    const prompt = `당신은 주택금융 공공기관의 성과관리 애널리스트입니다. 오늘은 ${RUN_DATE}입니다. 아래 주제의 최근 1~2개월간 정책·시장 동향을 Google 검색으로 조사해 핵심 사실을 8~10줄로 정리하세요.
+
+## 조사 주제
+${topic.title}
+(활용 지표: ${names})
+
+## 국토교통부 최근 보도자료 (사실 확인된 1차 자료 — 우선 반영)
+${pressText}
+
+## 조사 지침
+- 정부 정책 발표·제도 변경과 관련 통계 수치(전월/전년 대비)를 우선 조사하세요.
+- 활용 지표의 실적에 영향을 줄 수 있는 요인을 인과관계 중심으로 파악하세요.
+- 확인되지 않은 추측은 배제하고, 검색으로 확인된 사실만 시점과 함께 정리하세요.
+- 각 줄은 간결한 사실 문장으로 작성하세요 (출처 URL은 생략).`;
+    try {
+      const text = await callGemini(SEARCH_MODELS, prompt, { search:true, maxOutputTokens:4000 });
+      const rec = { topic:topic.id, text, researchedAt:new Date().toISOString(), pressLinks:related.map(p => p.link) };
+      out[topic.id] = rec; searched++;
+      console.log(`[조사] ${topic.id}: 새로 검색 ✅ (관련 보도자료 ${related.length}건)`);
+      try { await upsertEnv(key, rec); } catch(e) { console.log(`   (조사 결과 저장 실패: ${e.message.slice(0,100)})`); }
+    } catch(e) {
+      console.log(`[조사] ${topic.id}: 검색 실패 — ${e.message.slice(0,150)}`);
+      if (prev?.text) out[topic.id] = prev; // 실패 시 지난 조사 결과로 대체
+    }
+    await sleep(1000);
+  }
+  console.log(`검색 조사: 새로 검색 ${searched}개, 재사용 ${reused}개 주제\n`);
+  return out;
 }
 
 // 지표별 관련 시장지표 매칭 (해당 지표 분석에 근거로 넣을 것들)
 const MARKET_RELEVANCE = {
   'P-01': ['cd_rate','housing_permit'], 'P-02': ['jeonse_loan','mortgage_rate'],
-  'P-03': ['jeonse_index','jeonse_loan'], 'P-04': ['jeonse_index'],
+  'P-03': ['rent_volume','jeonse_index','jeonse_loan'], 'P-04': ['jeonse_index'],
   'P-05-2': [], 'P-09': ['cd_rate'],
-  '1-1': ['jeonse_index','jeonse_loan'], '1-2': ['sale_index','cd_rate','housing_permit'],
+  '1-1': ['rent_volume','jeonse_index','jeonse_loan'], '1-2': ['sale_index','cd_rate','housing_permit'],
   '2-1': ['sale_index','mortgage_rate','unsold_housing'], '2-2': ['jeonse_index'],
   '3-3': ['jeonse_index'], '4-1': ['cd_rate'], '4-2': [],
   '5': ['jeonse_index','sale_index','unsold_housing'], '6': ['mortgage_rate'],
@@ -306,6 +475,7 @@ const MARKET_NAMES = {
   mortgage_rate:'주택담보대출금리', jeonse_loan:'전세자금대출금리',
   sale_index:'매매가격지수', jeonse_index:'전세가격지수',
   housing_permit:'주택건설 인허가실적(누계)', unsold_housing:'미분양현황',
+  rent_volume:'아파트 전월세 거래량(서울·부산·대구·대전 합계)',
 };
 
 function buildMarketText(code, marketCtx){
@@ -314,14 +484,15 @@ function buildMarketText(code, marketCtx){
   for (const id of ids) {
     const m = marketCtx[id];
     if (!m) continue;
-    if (m.source === 'kosis') {
+    if (m.source === 'kosis' || m.source === 'molit') {
       // KOSIS: 누계는 전년동기比, 시점값은 전월/전년比
       const val = (m.value != null ? m.value.toLocaleString('ko-KR') : '-') + (m.unit || '');
       let line = `- ${MARKET_NAMES[id]}: 최신 ${val} (${m.asOf})`;
       if (m.kind === 'cumulative' && m.yoyPct !== null && m.yoyPct !== undefined) {
         line += `, 전년동기比 ${m.yoyPct>0?'+':''}${m.yoyPct}%`;
       } else if (m.momPct !== null && m.momPct !== undefined) {
-        line += `, 전월比 ${m.momPct>0?'+':''}${m.momPct}%, 전년比 ${m.yoyPct>0?'+':''}${m.yoyPct}%`;
+        line += `, 전월比 ${m.momPct>0?'+':''}${m.momPct}%`;
+        if (m.yoyPct !== null && m.yoyPct !== undefined) line += `, 전년比 ${m.yoyPct>0?'+':''}${m.yoyPct}%`;
       }
       lines.push(line);
       continue;
@@ -337,7 +508,7 @@ function buildMarketText(code, marketCtx){
 function buildPerfText(perf){
   if (!perf) return '(실적 데이터 없음)';
   const parts = [];
-  if (perf.achRate !== undefined) parts.push(`올해 현재 달성률 약 ${perf.achRate}% (연간목표 대비 누적)`);
+  if (perf.achRate !== undefined) parts.push(perf.achYear ? `작년(${perf.achYear}년) 최근 입력 기준 달성률 약 ${perf.achRate}% (올해 실적은 아직 미입력)` : `올해 현재 달성률 약 ${perf.achRate}% (연간목표 대비 누적)`);
   if (perf.lastYearOwnRate !== undefined) {
     parts.push(`작년 실제 집행률(자체 예산 대비) 약 ${perf.lastYearOwnRate}%`);
     if (perf.budgetGrowthPct !== undefined) {
@@ -350,7 +521,7 @@ function buildPerfText(perf){
   return parts.length ? parts.join(' / ') : '(실적 데이터 없음)';
 }
 
-async function analyzeWithGemini(name, desc, newsItems, previous, code, marketCtx, perfCtx){
+async function analyzeWithGemini(name, desc, newsItems, previous, code, marketCtx, perfCtx, research, pressItems){
   const newsText = newsItems.length
     ? newsItems.map((n,i)=>`[${i+1}] ${n.title}\n${n.snippet}`).join('\n\n')
     : '최근 1개월간 네이버에서 관련 뉴스를 찾지 못함.';
@@ -362,30 +533,12 @@ async function analyzeWithGemini(name, desc, newsItems, previous, code, marketCt
   const marketText = buildMarketText(code, marketCtx);
   const perfText = buildPerfText(perfCtx);
 
-  // [1단계] 검색 그라운딩으로 심층 조사 (자유 서술)
-  const searchPrompt = `당신은 공공기관 성과관리 애널리스트입니다. 아래 지표와 관련된 최근 1~2개월간의 정책·시장 동향을 Google 검색으로 조사해, 핵심 사실을 6~8줄로 정리하세요.
-
-## 분석 대상 지표
-- 지표명: "${name}"
-- 지표 설명: ${desc || '(설명 없음)'}
-
-## 참고: 이미 수집된 네이버 뉴스 (추가 조사 시 중복 피하기)
-${newsText}
-
-## 조사 지침
-- 정부 정책 발표, 제도 변경, 관련 통계 수치(전월/전년 대비 변동)를 우선 조사하세요.
-- 이 지표의 실적에 영향을 줄 수 있는 요인을 인과관계 중심으로 파악하세요.
-- 확인되지 않은 추측은 배제하고, 검색으로 확인된 사실만 정리하세요.
-- 각 줄은 간결한 사실 문장으로 작성하세요 (출처 URL은 생략).`;
-
-  let searchFindings = '';
-  try {
-    searchFindings = await callGeminiSearch(searchPrompt);
-  } catch(e) {
-    console.log(`   (검색 그라운딩 실패, 뉴스만으로 진행: ${e.message.slice(0,60)})`);
-  }
-  const findingsText = searchFindings
-    ? `\n## Gemini 심층 조사 결과 (Google 검색 기반)\n${searchFindings}\n`
+  // [1단계] 주제별 조사 결과(runResearch)를 근거로 사용
+  const findingsText = research?.text
+    ? `\n## 심층 조사 결과 (Google 검색 기반, ${kstDate(research.researchedAt)} 조사)\n${research.text}\n`
+    : '';
+  const pressText = pressItems.length
+    ? `\n## 국토교통부 보도자료 (1차 자료 — 기사와 다르면 이 내용을 우선)\n${pressItems.map(p=>`- (${kstDate(p.date)}) ${p.title}: ${p.snippet.slice(0,150)}`).join('\n')}\n`
     : '';
 
   // [2단계] 종합하여 JSON 정리 (그라운딩 없이)
@@ -397,8 +550,8 @@ ${newsText}
 
 ## 최근 뉴스 (네이버)
 ${newsText}
-${findingsText}
-## 실제 시장지표 (한국은행·부동산원 확정 수치)
+${pressText}${findingsText}
+## 실제 시장지표 (한국은행·부동산원·통계청·국토부 확정 수치)
 ${marketText}
 
 ## 우리 기관 실적 현황 (전망 판단 근거)
@@ -429,7 +582,7 @@ factors는 2~4개로 작성하세요.`;
   let lastErr;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      return await callGeminiOnce(prompt);
+      return parseJson(await callGemini(JSON_MODELS, prompt, { json:true, maxOutputTokens:3000 }));
     } catch(e) {
       lastErr = e;
       if (attempt < 2) {
@@ -504,6 +657,9 @@ async function updateSnapshotIndex(){
     return;
   }
 
+  const press = await fetchPress();
+  const research = await runResearch(press);
+
   const targets = TEST_MODE ? INDICATORS.slice(0, 3) : INDICATORS;
   console.log(TEST_MODE ? '🧪 테스트 모드: 앞 3개 지표만 실행\n' : '');
   let ok=0, fail=0;
@@ -514,10 +670,14 @@ async function updateSnapshotIndex(){
       const previous = await fetchPreviousAnalysis(ind.ws, ind.code);
       await backupPrevious(ind.ws, ind.code, previous);
       await sleep(300);
-      const analysis = await analyzeWithGemini(ind.name, ind.desc, news, previous, ind.code, marketCtx, perfCtx[`${ind.ws}:${ind.code}`]);
+      const topic = topicOf(ind.ws, ind.code);
+      const pressItems = topic ? pressForTopic(press, topic).slice(0,3) : [];
+      const analysis = await analyzeWithGemini(ind.name, ind.desc, news, previous, ind.code, marketCtx, perfCtx[`${ind.ws}:${ind.code}`], topic && research[topic.id], pressItems);
       await sleep(1000);
-      await saveToSupabase(ind.ws, ind.code, analysis, news);
-      console.log(` ✅ (뉴스 ${news.length}건${previous?', 전주비교 O':', 첫분석'})`);
+      // 화면의 '참고 뉴스' 맨 앞에 보도자료를 함께 표시
+      const refs = [...pressItems.map(p => ({ title:`[국토부 보도자료] ${p.title}`, snippet:p.snippet, link:p.link })), ...news.filter(n => !pressItems.some(p => p.link === n.link))];
+      await saveToSupabase(ind.ws, ind.code, analysis, refs);
+      console.log(` ✅ (뉴스 ${news.length}건, 보도자료 ${pressItems.length}건${previous?', 전주비교 O':', 첫분석'})`);
       ok++;
     }catch(e){
       console.log(` ❌ ${e.message.slice(0,600)}`);
@@ -528,5 +688,7 @@ async function updateSnapshotIndex(){
   try { await updateSnapshotIndex(); } catch(e){ console.log(`스냅샷 목록 갱신 실패: ${e.message.slice(0,200)}`); }
   console.log(`\n완료 — 성공 ${ok}, 실패 ${fail}`);
   console.log(`API 사용량 — 네이버 뉴스 검색: ${searchCallCount}회(한도 25,000/일), Gemini: ${geminiCallCount}회(한도 1500/일)`);
+  for (const [id,t] of Object.entries(tokenUse)) console.log(`   ${id}: ${t.calls}회, 입력 ${t.in.toLocaleString()} / 출력 ${t.out.toLocaleString()} / 생각 ${t.think.toLocaleString()} 토큰`);
+  console.log(`💰 이번 실행 예상요금: 약 ${Math.round(costUsd*KRW_PER_USD).toLocaleString()}원 ($${costUsd.toFixed(3)}, 환율 ${KRW_PER_USD}원 가정)`);
   if(fail>0 && ok===0) process.exit(1);
 })();
