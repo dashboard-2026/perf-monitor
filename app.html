@@ -685,15 +685,16 @@ const Presentation = makeIcon([["path", {
   };
 
 
-  const MARKET_STAT_IDS = ['cd_rate','jeonse_index','jeonse_loan','sale_index','base_rate','mortgage_rate','housing_permit','unsold_housing'];
+  const MARKET_STAT_IDS = ['cd_rate','jeonse_index','jeonse_loan','sale_index','base_rate','mortgage_rate','housing_permit','unsold_housing','rent_volume'];
   const MARKET_FIRST_ROW = 4; // 첫 줄에 항상 보이는 카드 수
   // 출처 약칭 표기
-  const MARKET_SOURCE_LABEL = { ecos:'한은', reb:'부동산원', kosis:'KOSIS' };
+  const MARKET_SOURCE_LABEL = { ecos:'한은', reb:'부동산원', kosis:'KOSIS', molit:'국토부 실거래가' };
   // 시장지표 분류 (소제목 + 카드 묶음)
   const MARKET_GROUPS = [
     { title:'금리 동향', ids:['base_rate','cd_rate','mortgage_rate','jeonse_loan'] },
     { title:'주택가격 동향', ids:['sale_index','jeonse_index'] },
     { title:'주택공급 동향', ids:['housing_permit','unsold_housing'] },
+    { title:'전월세 거래 동향', ids:['rent_volume'] },
   ];
 
   // 미니 선형 그래프 (SVG sparkline)
@@ -776,7 +777,7 @@ const Presentation = makeIcon([["path", {
     const renderCard = (id, dimmed) => {
       const s = stats[id];
       const isEcos = s.source === 'ecos';
-      const isKosis = s.source === 'kosis';
+      const isKosis = s.source === 'kosis' || s.source === 'molit';
       // 추세 색상: 최근 상승=rose, 하락=blue
       const trendColor = s.series && s.series.length >= 2
         ? (s.series[s.series.length-1].v >= s.series[0].v ? '#f43f5e' : '#3b82f6')
@@ -871,11 +872,11 @@ const Presentation = makeIcon([["path", {
     await Promise.all(Array.from({length: Math.min(limit, keys.length)}, worker));
     return out;
   }
-  const MARKET_TREND_NAMES = { base_rate:'기준금리', cd_rate:'CD금리(91일)', mortgage_rate:'주택담보대출 금리', jeonse_loan:'전세자금대출 금리', sale_index:'매매가격지수(전국)', jeonse_index:'전세가격지수(전국)', housing_permit:'주택건설 인허가실적', unsold_housing:'미분양현황' };
+  const MARKET_TREND_NAMES = { base_rate:'기준금리', cd_rate:'CD금리(91일)', mortgage_rate:'주택담보대출 금리', jeonse_loan:'전세자금대출 금리', sale_index:'매매가격지수(전국)', jeonse_index:'전세가격지수(전국)', housing_permit:'주택건설 인허가실적', unsold_housing:'미분양현황', rent_volume:'아파트 전월세 거래량(4대 도시)' };
   function fmtMarketVal(s) {
     if (!s || s.value == null) return '-';
     if (s.source === 'ecos') return s.value + '%';
-    if (s.source === 'kosis') return s.value.toLocaleString('ko-KR') + (s.unit || '');
+    if (s.source === 'kosis' || s.source === 'molit') return s.value.toLocaleString('ko-KR') + (s.unit || '');
     return String(Math.round(s.value * 1000) / 1000);
   }
 
