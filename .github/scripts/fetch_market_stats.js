@@ -125,7 +125,7 @@ async function fetchEcosStat(stat){
     } else {
       points = rows.map(r => ({ t: r.TIME, v: parseFloat(r.DATA_VALUE) }));
     }
-    return points.slice(-12); // 최근 12포인트
+    return points.slice(-13); // 최근 13포인트(전년 같은 달 비교용)
   }
 
   return {
@@ -194,8 +194,8 @@ async function fetchRebStat(stat){
   const prevMonth = findByOffset(1);
   const prevYear = findByOffset(12);
 
-  // 그래프용 시계열: 최근 12개월
-  const series = rows.slice(-12).map(r => ({ t: r.WRTTIME_IDTFR_ID, v: +parseFloat(r.DTA_VAL).toFixed(3) }));
+  // 그래프용 시계열: 최근 13개월(전년 같은 달 비교용)
+  const series = rows.slice(-13).map(r => ({ t: r.WRTTIME_IDTFR_ID, v: +parseFloat(r.DTA_VAL).toFixed(3) }));
 
   return {
     id: stat.id, name: stat.name, unit: '',
@@ -269,17 +269,44 @@ async function fetchKosisStat(stat){
 }
 
 // ── 국토부 실거래가: 아파트 전월세 거래량 ─────────────────────
-// 시군구별 월 거래건수(totalCount)를 합산. 계약 후 30일 내 신고라서 2개월 전 달까지를 확정치로 사용
+// 전국 256개 시군구의 월 거래건수(totalCount)를 합산. 계약 후 30일 내 신고라서 2개월 전 달까지를 확정치로 사용
+// 코드표는 2026년 행정구역 개편 반영본(화성 4개 구, 인천 4개 구, 전남광주 12xxx). 실거래가 API는 과거 달도 새 코드로만 조회됨
+// → 행정구역이 또 바뀌면 이 목록을 갱신해야 함 (0건 지역이 갑자기 늘면 로그에 표시하고 저장하지 않음)
 const RENT_AREAS = [
-  // 서울 25개 구
+  // 서울 25
   '11110','11140','11170','11200','11215','11230','11260','11290','11305','11320','11350','11380','11410','11440','11470','11500','11530','11545','11560','11590','11620','11650','11680','11710','11740',
-  // 부산 16개 구·군
+  // 전남광주 27
+  '12110','12130','12150','12170','12190','12210','12240','12270','12300','12330','12710','12720','12730','12740','12750','12760','12770','12780','12790','12800','12810','12820','12830','12840','12850','12860','12870',
+  // 부산 16
   '26110','26140','26170','26200','26230','26260','26290','26320','26350','26380','26410','26440','26470','26500','26530','26710',
-  // 대구 9개 구·군
+  // 대구 9
   '27110','27140','27170','27200','27230','27260','27290','27710','27720',
-  // 대전 5개 구
+  // 인천 11
+  '28125','28155','28177','28185','28200','28237','28245','28275','28290','28710','28720',
+  // 대전 5
   '30110','30140','30170','30200','30230',
+  // 울산 5
+  '31110','31140','31170','31200','31710',
+  // 세종 1
+  '36110',
+  // 경기 47
+  '41111','41113','41115','41117','41131','41133','41135','41150','41171','41173','41192','41194','41196','41210','41220','41250','41271','41273','41281','41285','41287','41290','41310','41360','41370','41390','41410','41430','41450','41461','41463','41465','41480','41500','41550','41570','41591','41593','41595','41597','41610','41630','41650','41670','41800','41820','41830',
+  // 충북 14
+  '43111','43112','43113','43114','43130','43150','43720','43730','43740','43745','43750','43760','43770','43800',
+  // 충남 16
+  '44131','44133','44150','44180','44200','44210','44230','44250','44270','44710','44760','44770','44790','44800','44810','44825',
+  // 경북 23
+  '47111','47113','47130','47150','47170','47190','47210','47230','47250','47280','47290','47730','47750','47760','47770','47820','47830','47840','47850','47900','47920','47930','47940',
+  // 경남 22
+  '48121','48123','48125','48127','48129','48170','48220','48240','48250','48270','48310','48330','48720','48730','48740','48820','48840','48850','48860','48870','48880','48890',
+  // 제주 2
+  '50110','50130',
+  // 강원 18
+  '51110','51130','51150','51170','51190','51210','51230','51720','51730','51750','51760','51770','51780','51790','51800','51810','51820','51830',
+  // 전북 15
+  '52111','52113','52130','52140','52180','52190','52210','52710','52720','52730','52740','52750','52770','52790','52800',
 ];
+const RENT_MAX_ZERO_AREAS = 15; // 평소 거래 0건인 군 지역은 몇 곳뿐 — 이보다 많으면 코드 변경·장애로 판단
 async function rentCount(area, ym){
   const key = DATA_GO_KR_KEY.includes('%') ? DATA_GO_KR_KEY : encodeURIComponent(DATA_GO_KR_KEY);
   const url = `https://apis.data.go.kr/1613000/RTMSDataSvcAptRent/getRTMSDataSvcAptRent?serviceKey=${key}&LAWD_CD=${area}&DEAL_YMD=${ym}&pageNo=1&numOfRows=1`;
@@ -292,7 +319,7 @@ async function rentCount(area, ym){
       if (m) return parseInt(m[1], 10);
       const msg = text.match(/<returnAuthMsg>([^<]*)|<resultMsg>([^<]*)/);
       last = new Error(`국토부 HTTP ${res.status} ${(msg && (msg[1] || msg[2])) || ''}`.trim());
-      if (res.status === 401 || res.status === 403) break;
+      if (res.status === 401 || res.status === 403 || /LIMITED_NUMBER|EXCEEDS/i.test(text)) { last.fatal = true; break; }
     } catch(e) { last = e; }
     await sleep(1000 * (i + 1));
   }
@@ -303,23 +330,28 @@ async function fetchRentVolume(){
   const ymAt = back => { const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1)); return d.toISOString().slice(0,7).replace('-',''); };
   const months = []; for (let b = 14; b >= 2; b--) months.push(ymAt(b)); // 최근 13개월
   // 이미 모아둔 과거 월은 재사용하고 최근 2개월만 다시 집계 (첫 실행만 13개월 전체)
-  const prev = await sbGetMarket('market:rent_volume');
-  const old = {}; (prev?.series || []).forEach(p => { old[p.t] = p.v; });
+  // 월별로 임시 저장해 두어, 첫 실행이 중간에 끊겨도 다음 실행 때 이어서 집계
+  const cache = (await sbGetMarket('market:_rent_months_kr')) || {};
   const series = [];
   for (const ym of months) {
-    if (old[ym] !== undefined && ym < months[months.length-2]) { series.push({ t:ym, v:old[ym] }); continue; }
-    let sum = 0;
-    for (let i = 0; i < RENT_AREAS.length; i += 5) { // 5개씩 동시 호출
-      const part = await Promise.all(RENT_AREAS.slice(i, i+5).map(a => rentCount(a, ym)));
-      sum += part.reduce((x,y) => x+y, 0);
-      await sleep(100);
+    if (cache[ym] !== undefined && ym < months[months.length-2]) { series.push({ t:ym, v:cache[ym] }); continue; }
+    let sum = 0; const zero = [];
+    for (let i = 0; i < RENT_AREAS.length; i += 8) { // 8개씩 동시 호출
+      const areas = RENT_AREAS.slice(i, i+8);
+      const part = await Promise.all(areas.map(a => rentCount(a, ym)));
+      part.forEach((v,k) => { sum += v; if (v === 0) zero.push(areas[k]); });
+      await sleep(50);
     }
+    if (zero.length > RENT_MAX_ZERO_AREAS) throw new Error(`국토부: ${ym} 거래 0건 지역이 ${zero.length}곳 — 지역코드 변경 의심, 저장 안 함 (${zero.slice(0,10).join(',')}…)`);
+    console.log(`\n   (${ym}: ${sum.toLocaleString()}건, 0건 지역 ${zero.length}곳${zero.length ? ' '+zero.join(',') : ''})`);
     series.push({ t:ym, v:sum });
+    cache[ym] = sum;
+    await saveToSupabase('market:_rent_months_kr', cache);
   }
   const last = series[series.length-1], pm = series[series.length-2], py = series[0];
   if (!last.v) throw new Error('국토부: 거래량 0건(응답 확인 필요)');
   const pct = b => b && b.v ? +(((last.v - b.v) / b.v) * 100).toFixed(1) : null;
-  return { id:'rent_volume', name:'아파트 전월세 거래량(4대 도시)', unit:'건', kind:'snapshot',
+  return { id:'rent_volume_kr', name:'아파트 전월세 거래량(전국)', unit:'건', kind:'snapshot',
     value:last.v, asOf:last.t, momChange:last.v-pm.v, momPct:pct(pm), yoyChange:last.v-py.v, yoyPct:pct(py), series };
 }
 
@@ -431,7 +463,7 @@ async function updateSnapshotIndex(){
     try {
       process.stdout.write('[국토부] 아파트 전월세 거래량...');
       const result = await fetchRentVolume();
-      await saveWithSnapshot('rent_volume', { ...result, source:'molit', updatedAt });
+      await saveWithSnapshot('rent_volume_kr', { ...result, source:'molit', updatedAt });
       console.log(` ✅ ${result.value.toLocaleString()}${result.unit} (${result.asOf})`);
       ok++;
     } catch(e) {
