@@ -30,14 +30,33 @@ const REB_STATS = [
 // 통계청(KOSIS): 통계표마다 "전국" 위치·누계여부가 달라 config로 정의
 // filter: 응답 행 중 전국·총계를 고르는 조건 (KOSIS 필드명:값)
 // type: 'cumulative'(연초누계 → 전년동기比) | 'snapshot'(시점 재고량 → 전월/전년比)
+// objL: 분류코드를 직접 지정(없으면 전체 조회) / monthlyToCum: 월별 수치만 주는 표를 연초누계로 환산
 const KOSIS_STATS = [
   {
     id: 'housing_permit',
-    name: '주택건설 인허가실적',
+    name: '주택건설 인허가실적(누계)',
     orgId: '116', tblId: 'DT_MLTM_1946', itmId: '13103871089T1',
     prdCnt: 24,                                  // 전년동기 비교 위해 24개월
     filter: { C3_NM: '전국', C1_NM: '총 계', C2_NM: '총 계' },
     type: 'cumulative', unit: '호',
+  },
+  {
+    id: 'housing_start',
+    name: '주택건설 착공실적(누계)',
+    orgId: '116', tblId: 'DT_MLTM_5386', itmId: '13103766971T1',
+    objL: ['13102766971A.0001', '13102766971B.0001', 'ALL'], // 부문 총계 · 총계 · 지역 전체
+    prdCnt: 26,                                  // 13개월 누계 계산에 최대 전전년 1월분까지 필요
+    filter: { C3_NM: '전국' },
+    monthlyToCum: true, type: 'cumulative', unit: '호',
+  },
+  {
+    id: 'housing_complete',
+    name: '주택건설 준공실적(누계)',
+    orgId: '116', tblId: 'DT_MLTM_5372', itmId: '13103766972T1',
+    objL: ['13102766972A.0001', '13102766972B.0001', 'ALL'],
+    prdCnt: 26,
+    filter: { C3_NM: '전국' },
+    monthlyToCum: true, type: 'cumulative', unit: '호',
   },
   {
     id: 'unsold_housing',
@@ -210,9 +229,32 @@ async function fetchRebStat(stat){
 
 // ── 통계청 KOSIS 조회 ────────────────────────────────────────
 // config.filter로 전국·총계 행만 골라 최신값 + 비교값 + 시계열 계산
+// 월별 수치 → 연초누계. 그 해 1월부터 빠진 달 없이 이어지는 달만 사용(중간이 비면 누계가 작게 나오므로 제외)
+function toCumulative(rows){
+  const byYm = {};
+  for (const r of rows) {
+    const v = parseFloat(r.DT);
+    if (isNaN(v)) continue;
+    if (byYm[r.PRD_DE] !== undefined && byYm[r.PRD_DE] !== v) throw new Error(`KOSIS: ${r.PRD_DE} 전국 값이 둘 이상`);
+    byYm[r.PRD_DE] = v;
+  }
+  const out = [];
+  for (const ym of Object.keys(byYm).sort()) {
+    let sum = 0, ok = true;
+    for (let m = 1; m <= +ym.slice(4,6); m++) {
+      const v = byYm[ym.slice(0,4) + String(m).padStart(2,'0')];
+      if (v === undefined) { ok = false; break; }
+      sum += v;
+    }
+    if (ok) out.push({ PRD_DE: ym, DT: String(sum) });
+  }
+  if (out.length === 0) throw new Error('KOSIS: 누계로 환산할 월별 자료 부족');
+  return out;
+}
 async function fetchKosisStat(stat){
+  const [l1, l2, l3] = stat.objL || ['ALL','ALL','ALL'];
   const url = `https://kosis.kr/openapi/Param/statisticsParameterData.do?method=getList`
-    + `&apiKey=${KOSIS_KEY}&itmId=${stat.itmId}+&objL1=ALL&objL2=ALL&objL3=ALL`
+    + `&apiKey=${KOSIS_KEY}&itmId=${stat.itmId}+&objL1=${l1}&objL2=${l2}&objL3=${l3}`
     + `&objL4=&objL5=&objL6=&objL7=&objL8=&format=json&jsonVD=Y`
     + `&prdSe=M&newEstPrdCnt=${stat.prdCnt}&orgId=${stat.orgId}&tblId=${stat.tblId}`;
   const res = await fetch(url);
@@ -224,13 +266,15 @@ async function fetchKosisStat(stat){
   // 전국·총계 행만 필터링 (config.filter 조건 전부 만족)
   // 공백 정규화(연속 공백→1칸, 앞뒤 제거): KOSIS가 "총  계"처럼 공백을 여러 칸 쓰는 경우 대응
   const normSpace = s => (s || '').replace(/\s+/g, ' ').trim();
-  const nation = data.filter(row =>
+  let nation = data.filter(row =>
     Object.keys(stat.filter).every(k => normSpace(row[k]) === normSpace(stat.filter[k]))
   );
   if (nation.length === 0) {
     console.log(`   (참고: ${stat.name} 필터 매칭 0건, 첫 행 샘플: ${JSON.stringify(data[0]).slice(0,300)})`);
     throw new Error('KOSIS: 전국 필터 매칭 없음');
   }
+
+  if (stat.monthlyToCum) nation = toCumulative(nation);
 
   // 기간순 정렬 후 최신값
   nation.sort((a,b) => (a.PRD_DE||'').localeCompare(b.PRD_DE||''));
