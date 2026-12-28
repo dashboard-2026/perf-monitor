@@ -13,7 +13,7 @@
  *  - 검색 조사는 지표별(18회)이 아니라 주제별(8개 묶음)로 1회만 실행하고 결과를 공유
  *  - 새 정책 보도자료가 없는 주제는 지난 조사 결과를 재사용 (최소 2주에 1회는 새로 조사)
  *  - 최종 정리는 저가 모델 사용, '생각' 수준 최소화, 실행 로그에 토큰·예상요금 표시
- *  - 국토교통부 보도자료(정책브리핑), 아파트 전월세 거래량(실거래가)을 분석 근거로 추가
+ *  - 정부 보도자료(정책브리핑: 국토부·금융위·재경부), 아파트 전월세 거래량(실거래가)을 분석 근거로 추가
  *  - '26.11 기관장 지표 개편(P-01·P-03 상품 추가) 반영
  *
  * (v3 기준) 예상 API 사용량(주 1회 실행 기준): 네이버 뉴스 약 72회(한도 25,000/일),
@@ -103,7 +103,7 @@ const JSON_MODELS = [
 const KRW_PER_USD = 1450; // 예상요금 환산용(참고값)
 
 // ── 검색 조사 주제 묶음 ─────────────────────────────────────────
-// press: 국토부 보도자료 제목·본문에 이 단어가 있으면 "정책 변화 있음"으로 보고 새로 검색
+// press: 정부 보도자료 제목·본문에 이 단어가 있으면 "정책 변화 있음"으로 보고 새로 검색
 const RESEARCH_MAX_AGE_DAYS = 13; // 마지막 조사 후 이 기간이 지나면 무조건 새로 검색
 const TOPICS = [
   { id:'jeonse', title:'전월세 시장과 임차인 보호(전세보증금 반환보증, 전세사기 대책, 전월세 거래량, 전세임대)', members:['ceo:P-03','inst:1-1'],
@@ -176,40 +176,64 @@ async function searchNewsForKeyword(keyword){
   return merged;
 }
 
-// ── 국토교통부 보도자료 수집 ─────────────────────────────────────
-// 정책브리핑 RSS → 국토부 RSS → (둘 다 막히면) 네이버 검색 중 정부 사이트 원문만 선별
-const PRESS_FEEDS = [
-  'https://www.korea.kr/rss/dept_molit.xml',
-  'https://www.molit.go.kr/dev/board/board_rss.jsp?rss_id=NEWS',
-];
+// ── 정부 보도자료 수집 (국토부·금융위·재경부) ─────────────────────────
+// 정책브리핑 RSS는 2026-07-01 종료, 국토부 사이트는 자동 접속을 막음
+// → 정책브리핑 보도자료 목록을 부처·기간으로 조회. 막히면 네이버 검색 중 정부 사이트 원문만 선별
+const PRESS_LIST_URL = 'https://www.korea.kr/briefing/pressReleaseList.do';
+const PRESS_DEPTS = { A00006:'국토교통부', C00003:'금융위원회', A00041:'재정경제부' };
+const PRESS_SKIP = /동정|\[인사\]|채용|시상|수상|포상|공모전|피싱/; // 정책 변화가 아닌 글
 function xmlText(block, tag){
   const m = block.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, 'i'));
   if (!m) return '';
   const raw = m[1].replace(/<!\[CDATA\[|\]\]>/g, '');
   return stripHtml(stripHtml(raw)).replace(/&nbsp;|&#160;/g,' ').replace(/&#39;|&apos;/g,"'").replace(/\s+/g,' ').trim();
 }
-function parseRss(xml){
-  return (xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || []).map(b => ({
-    title: xmlText(b,'title'), link: xmlText(b,'link'), snippet: xmlText(b,'description').slice(0,300),
-    date: new Date(xmlText(b,'pubDate') || xmlText(b,'dc:date')),
-  })).filter(i => i.title && !isNaN(i.date.getTime()));
+// 목록 HTML → { items, total, broken }. 항목은 있는데 제목·날짜를 못 읽으면 broken (사이트 개편 감지용)
+function parsePressList(html){
+  const items = []; let broken = 0;
+  for (const m of html.matchAll(/<a[^>]+href="[^"]*pressReleaseView\.do\?newsId=(\d+)[^"]*"[^>]*>([\s\S]*?)<\/a>/g)) {
+    const title = xmlText(m[2],'strong').replace(/&middot;/g,'·');
+    const src = m[2].match(/<span class="source">\s*<span>(\d{4})[.-](\d{2})[.-](\d{2})\.?<\/span>\s*<span>([^<]*)<\/span>/);
+    if (!src) { broken++; continue; }
+    if (!title) continue;
+    const lead = stripHtml((m[2].match(/<span class="lead">([\s\S]*?)<\/span>/) || [])[1] || '').replace(/&middot;/g,'·').replace(/\s+/g,' ').trim();
+    items.push({ title, dept: src[4].trim(), date: new Date(`${src[1]}-${src[2]}-${src[3]}T00:00:00+09:00`),
+      link: `https://www.korea.kr/briefing/pressReleaseView.do?newsId=${m[1]}`,
+      snippet: /보도자료 내용입니다/.test(lead) ? '' : lead.slice(0,300) });
+  }
+  const total = html.match(/총\s*<strong>([\d,]+)/);
+  return { items, total: total ? Number(total[1].replace(/,/g,'')) : null, broken };
 }
 async function fetchPress(){
   const since = Date.now() - 14*24*60*60*1000; // 최근 2주
-  for (const url of PRESS_FEEDS) {
-    try {
-      const res = await fetch(url, { headers:{ 'User-Agent':'Mozilla/5.0 (compatible; RSS reader)' }, signal: AbortSignal.timeout(20000) });
+  const ymd = t => new Date(t + 9*60*60*1000).toISOString().slice(0,10);
+  try {
+    const byLink = new Map(); let total = null;
+    for (let page = 1; page <= 20; page++) { // 한 쪽 20건
+      const res = await fetch(PRESS_LIST_URL, { method:'POST',
+        headers:{ 'User-Agent':'Mozilla/5.0 (compatible; hug-perf-monitor)' },
+        body: new URLSearchParams({ repCodeType:'정부부처', repCode:Object.keys(PRESS_DEPTS).join(','), startDate:ymd(since), endDate:ymd(Date.now()), pageIndex:String(page) }),
+        signal: AbortSignal.timeout(20000) });
       if (!res.ok) throw new Error('HTTP '+res.status);
-      const buf = await res.arrayBuffer();
-      let xml = new TextDecoder('utf-8').decode(buf);
-      if (/encoding=["']euc-kr/i.test(xml.slice(0,200))) xml = new TextDecoder('euc-kr').decode(buf);
-      const items = parseRss(xml);
-      if (items.length === 0) throw new Error('보도자료 항목 없음');
-      const recent = items.filter(i => i.date.getTime() >= since);
-      console.log(`국토부 보도자료: ${recent.length}건 (최근 2주, ${new URL(url).host})`);
-      return recent;
-    } catch(e) { console.log(`   (보도자료 수집 실패: ${new URL(url).host} - ${e.message.slice(0,80)})`); }
-  }
+      const r = parsePressList(await res.text());
+      if (r.total === null || r.broken) throw new Error('목록 형식이 바뀐 것으로 보임');
+      total = r.total;
+      const before = byLink.size;
+      for (const it of r.items) byLink.set(it.link, it);
+      if (byLink.size >= total || byLink.size === before) break;
+      await sleep(1000);
+    }
+    const all = [...byLink.values()];
+    if (all.length < total) console.log(`   (보도자료 ${total}건 중 ${all.length}건만 읽음)`);
+    if (total > 0 && all.length === 0) throw new Error('목록 형식이 바뀐 것으로 보임');
+    // 기간·부처 조건이 무시된 응답이 와도 엉뚱한 글이 섞이지 않게 한 번 더 거름
+    const depts = Object.values(PRESS_DEPTS);
+    const recent = all.filter(i => depts.includes(i.dept) && i.date.getTime() >= since - 24*60*60*1000 && !PRESS_SKIP.test(i.title));
+    if (recent.length === 0) throw new Error(`최근 2주 해당 부처 자료 0건 (목록 ${all.length}건)`);
+    const count = depts.map(d => `${d} ${recent.filter(i => i.dept === d).length}`).join(', ');
+    console.log(`정부 보도자료: ${recent.length}건 (최근 2주, 정책브리핑 — ${count})`);
+    return recent;
+  } catch(e) { console.log(`   (정책브리핑 보도자료 수집 실패: ${e.message.slice(0,80)} → 네이버 검색으로 대체)`); }
   try {
     const seen = new Set(), out = [];
     for (const q of ['국토교통부 보도자료 주택', '국토교통부 전세 대책', '국토교통부 주택공급']) {
@@ -218,9 +242,9 @@ async function fetchPress(){
       }
       await sleep(300);
     }
-    if (out.length) { console.log(`국토부 보도자료: ${out.length}건 (네이버 검색 경유)`); return out; }
+    if (out.length) { console.log(`정부 보도자료: ${out.length}건 (네이버 검색 경유)`); return out; }
   } catch(e) {}
-  console.log('국토부 보도자료: 수집 못함 → 이번 주는 모든 주제를 새로 검색');
+  console.log('정부 보도자료: 수집 못함 → 이번 주는 모든 주제를 새로 검색');
   return null;
 }
 function pressForTopic(press, topic){
@@ -357,7 +381,7 @@ async function loadPerfContext(){
 
 // 시장지표 로딩 (금리·가격지수 최신값 + 추세)
 async function loadMarketContext(){
-  const ids = ['base_rate','cd_rate','mortgage_rate','jeonse_loan','sale_index','jeonse_index','housing_permit','unsold_housing','rent_volume'];
+  const ids = ['base_rate','cd_rate','mortgage_rate','jeonse_loan','sale_index','jeonse_index','housing_permit','housing_start','housing_complete','unsold_housing','rent_volume_kr'];
   const out = {};
   for (const id of ids) {
     const p = await sbGet('market_stats', `market:${id}`);
@@ -427,7 +451,7 @@ async function runResearch(press){
       console.log(`[조사] ${topic.id}: 새 정책자료 없음 → ${kstDate(prevAt)} 조사 결과 재사용`);
       continue;
     }
-    const pressText = related.slice(0,5).map(p => `- (${kstDate(p.date)}) ${p.title}: ${p.snippet.slice(0,150)}`).join('\n') || '(최근 2주 관련 보도자료 없음)';
+    const pressText = related.slice(0,5).map(p => `- (${kstDate(p.date)}) ${p.dept ? '['+p.dept+'] ' : ''}${p.title}${p.snippet ? ': '+p.snippet.slice(0,150) : ''}`).join('\n') || '(최근 2주 관련 보도자료 없음)';
     const names = topic.members.map(k => INDICATORS.find(i => `${i.ws}:${i.code}` === k)?.name).filter(Boolean).join(', ');
     const prompt = `당신은 주택금융 공공기관의 성과관리 애널리스트입니다. 오늘은 ${RUN_DATE}입니다. 아래 주제의 최근 1~2개월간 정책·시장 동향을 Google 검색으로 조사해 핵심 사실을 8~10줄로 정리하세요.
 
@@ -435,7 +459,7 @@ async function runResearch(press){
 ${topic.title}
 (활용 지표: ${names})
 
-## 국토교통부 최근 보도자료 (사실 확인된 1차 자료 — 우선 반영)
+## 정부 부처 최근 보도자료 (공식 1차 자료 — 우선 반영하고, 제목만 있는 자료는 검색으로 내용을 확인)
 ${pressText}
 
 ## 조사 지침
@@ -461,12 +485,12 @@ ${pressText}
 
 // 지표별 관련 시장지표 매칭 (해당 지표 분석에 근거로 넣을 것들)
 const MARKET_RELEVANCE = {
-  'P-01': ['cd_rate','housing_permit'], 'P-02': ['jeonse_loan','mortgage_rate'],
-  'P-03': ['rent_volume','jeonse_index','jeonse_loan'], 'P-04': ['jeonse_index'],
+  'P-01': ['cd_rate','housing_permit','housing_start','housing_complete'], 'P-02': ['jeonse_loan','mortgage_rate'],
+  'P-03': ['rent_volume_kr','jeonse_index','jeonse_loan'], 'P-04': ['jeonse_index'],
   'P-05-2': [], 'P-09': ['cd_rate'],
-  '1-1': ['rent_volume','jeonse_index','jeonse_loan'], '1-2': ['sale_index','cd_rate','housing_permit'],
+  '1-1': ['rent_volume_kr','jeonse_index','jeonse_loan'], '1-2': ['sale_index','cd_rate','housing_permit','housing_start','housing_complete'],
   '2-1': ['sale_index','mortgage_rate','unsold_housing'], '2-2': ['jeonse_index'],
-  '3-3': ['jeonse_index'], '4-1': ['cd_rate'], '4-2': [],
+  '3-3': ['jeonse_index'], '4-1': ['cd_rate','housing_start','housing_complete'], '4-2': [],
   '5': ['jeonse_index','sale_index','unsold_housing'], '6': ['mortgage_rate'],
   '7': ['mortgage_rate','jeonse_loan','base_rate'], '8-1': ['cd_rate'],
 };
@@ -474,8 +498,8 @@ const MARKET_NAMES = {
   base_rate:'기준금리', cd_rate:'CD금리(91일)',
   mortgage_rate:'주택담보대출금리', jeonse_loan:'전세자금대출금리',
   sale_index:'매매가격지수', jeonse_index:'전세가격지수',
-  housing_permit:'주택건설 인허가실적(누계)', unsold_housing:'미분양현황',
-  rent_volume:'아파트 전월세 거래량(서울·부산·대구·대전 합계)',
+  housing_permit:'주택건설 인허가실적(누계)', housing_start:'주택건설 착공실적(누계)', housing_complete:'주택건설 준공실적(누계)', unsold_housing:'미분양현황',
+  rent_volume_kr:'아파트 전월세 거래량(전국)',
 };
 
 function buildMarketText(code, marketCtx){
@@ -538,7 +562,7 @@ async function analyzeWithGemini(name, desc, newsItems, previous, code, marketCt
     ? `\n## 심층 조사 결과 (Google 검색 기반, ${kstDate(research.researchedAt)} 조사)\n${research.text}\n`
     : '';
   const pressText = pressItems.length
-    ? `\n## 국토교통부 보도자료 (1차 자료 — 기사와 다르면 이 내용을 우선)\n${pressItems.map(p=>`- (${kstDate(p.date)}) ${p.title}: ${p.snippet.slice(0,150)}`).join('\n')}\n`
+    ? `\n## 정부 부처 보도자료 (공식 1차 자료 — 기사와 다르면 이 내용을 우선, 제목만 있으면 제목 이상의 내용을 추측하지 말 것)\n${pressItems.map(p=>`- (${kstDate(p.date)}) ${p.dept ? '['+p.dept+'] ' : ''}${p.title}${p.snippet ? ': '+p.snippet.slice(0,150) : ''}`).join('\n')}\n`
     : '';
 
   // [2단계] 종합하여 JSON 정리 (그라운딩 없이)
@@ -675,7 +699,7 @@ async function updateSnapshotIndex(){
       const analysis = await analyzeWithGemini(ind.name, ind.desc, news, previous, ind.code, marketCtx, perfCtx[`${ind.ws}:${ind.code}`], topic && research[topic.id], pressItems);
       await sleep(1000);
       // 화면의 '참고 뉴스' 맨 앞에 보도자료를 함께 표시
-      const refs = [...pressItems.map(p => ({ title:`[국토부 보도자료] ${p.title}`, snippet:p.snippet, link:p.link })), ...news.filter(n => !pressItems.some(p => p.link === n.link))];
+      const refs = [...pressItems.map(p => ({ title:`[${p.dept || '정부'} 보도자료] ${p.title}`, snippet:p.snippet, link:p.link })), ...news.filter(n => !pressItems.some(p => p.link === n.link))];
       await saveToSupabase(ind.ws, ind.code, analysis, refs);
       console.log(` ✅ (뉴스 ${news.length}건, 보도자료 ${pressItems.length}건${previous?', 전주비교 O':', 첫분석'})`);
       ok++;
