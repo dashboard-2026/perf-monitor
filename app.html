@@ -685,7 +685,7 @@ const Presentation = makeIcon([["path", {
   };
 
 
-  const MARKET_STAT_IDS = ['cd_rate','jeonse_index','jeonse_loan','sale_index','base_rate','mortgage_rate','housing_permit','unsold_housing','rent_volume'];
+  const MARKET_STAT_IDS = ['cd_rate','jeonse_index','jeonse_loan','sale_index','base_rate','mortgage_rate','housing_permit','unsold_housing','rent_volume_kr'];
   const MARKET_FIRST_ROW = 4; // 첫 줄에 항상 보이는 카드 수
   // 출처 약칭 표기
   const MARKET_SOURCE_LABEL = { ecos:'한은', reb:'부동산원', kosis:'KOSIS', molit:'국토부 실거래가' };
@@ -694,7 +694,7 @@ const Presentation = makeIcon([["path", {
     { title:'금리 동향', ids:['base_rate','cd_rate','mortgage_rate','jeonse_loan'] },
     { title:'주택가격 동향', ids:['sale_index','jeonse_index'] },
     { title:'주택공급 동향', ids:['housing_permit','unsold_housing'] },
-    { title:'전월세 거래 동향', ids:['rent_volume'] },
+    { title:'전월세 거래 동향', ids:['rent_volume_kr'] },
   ];
 
   // 미니 선형 그래프 (SVG sparkline)
@@ -744,6 +744,105 @@ const Presentation = makeIcon([["path", {
     }, 'Gemini');
   }
 
+  // ─── 시장지표 상세 창: 큰 그래프 + 월별 수치 (카드 클릭 시) ─────────────────
+  const MARKET_DETAIL_NOTE = {
+    ecos:'출처: 한국은행 ECOS · 일별 금리는 매월 마지막 값(이번 달은 최근 고시일 값)',
+    reb:'출처: 한국부동산원 R-ONE · 전국 월간 지수',
+    kosis:'출처: 통계청 KOSIS(국토교통부 통계) · 전국 기준',
+    molit:'출처: 국토교통부 실거래가 · 전국 아파트 전월세 신고 건수(계약월 기준, 2개월 전까지 집계, 이후 신고·정정으로 일부 변동 가능)',
+  };
+  // 월별 행 계산: 증감(금리 %p / 지수·건수 %) 또는 누계 지표의 그 달 증가분
+  function marketMonthlyRows(s) {
+    const cum = s.kind === 'cumulative';
+    const nextYm = ym => { let y = +ym.slice(0,4), m = +ym.slice(4,6) + 1; if (m > 12) { m = 1; y++; } return y + String(m).padStart(2,'0'); };
+    return (s.series || []).map((p, i, arr) => {
+      const t = String(p.t).slice(0,6);
+      const prev = i > 0 && nextYm(String(arr[i-1].t).slice(0,6)) === t ? arr[i-1] : null;
+      let diff = null, pct = null;
+      if (cum) diff = t.slice(4,6) === '01' ? p.v : (prev ? p.v - prev.v : null);
+      else if (prev) { diff = p.v - prev.v; pct = prev.v ? diff / prev.v * 100 : null; }
+      return { t, label: t.slice(0,4) + '.' + t.slice(4,6), v: p.v, diff, pct };
+    });
+  }
+  function MarketDetailModal({ stats, id, setId, order }) {
+    const s = stats[id];
+    const idx = order.indexOf(id);
+    const go = d => setId(order[(idx + d + order.length) % order.length]);
+    React.useEffect(() => {
+      const h = e => {
+        if (e.key === 'Escape') setId(null);
+        else if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); go(1); }
+      };
+      window.addEventListener('keydown', h);
+      return () => window.removeEventListener('keydown', h);
+    }, [id, order.length]);
+    React.useEffect(() => {
+      const old = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+      return () => { document.body.style.overflow = old; };
+    }, []);
+
+    const isRate = s.source === 'ecos', isIndex = s.source === 'reb', cum = s.kind === 'cumulative';
+    const unit = isRate ? '%' : (s.unit || '');
+    const num = v => v === null || v === undefined ? '-' : isRate ? v.toFixed(2) : isIndex ? v.toFixed(2) : Math.round(v).toLocaleString('ko-KR');
+    const rows = marketMonthlyRows(s);
+    const last = rows[rows.length-1];
+    const yearAgo = rows.find(r => r.t === (+last.t.slice(0,4) - 1) + last.t.slice(4,6));
+    const color = v => v > 0 ? '#e11d48' : v < 0 ? '#2563eb' : '#64748b';
+    const signed = (v, d) => (v > 0 ? '+' : '') + v.toFixed(d);
+    const changeText = r => {
+      if (r.diff === null) return '-';
+      if (cum) return Math.round(r.diff).toLocaleString('ko-KR') + unit;
+      const arrow = r.diff > 0 ? '▲ ' : r.diff < 0 ? '▼ ' : '';
+      if (isRate) return Math.abs(r.diff) < 0.005 ? '변동 없음' : arrow + Math.abs(r.diff).toFixed(2) + '%p';
+      return arrow + num(Math.abs(r.diff)) + (r.pct === null ? '' : ' (' + signed(r.pct, isIndex ? 2 : 1) + '%)');
+    };
+    const h = React.createElement;
+    const chip = (label, v, digits, suffix) => v === null || v === undefined || isNaN(v) ? null
+      : h('span',{key:label,className:'text-sm'}, h('span',{className:'text-slate-500'}, label + ' '), h('b',{style:{color:color(v)}}, signed(v, digits) + suffix));
+    const yoy = yearAgo ? (isRate ? last.v - yearAgo.v : (yearAgo.v ? (last.v - yearAgo.v) / yearAgo.v * 100 : null)) : (isRate ? null : s.yoyPct);
+    const mom = cum || last.diff === null ? null : isRate ? last.diff : last.pct;
+    const d = isRate || isIndex ? 2 : 1, suf = isRate ? '%p' : '%';
+    const navBtn = (label, txt, fn) => h('button',{onClick:fn,'aria-label':label,title:label,className:'text-slate-600 hover:bg-slate-100 rounded-lg',style:{width:40,height:40,fontSize:16}}, txt);
+    const chartRows = rows.map(r => ({ 월: r.label, 값: r.v }));
+    const RC = window.Recharts;
+
+    return ReactDOM.createPortal(h('div',{role:'dialog','aria-modal':true,'aria-label':s.name + ' 월별 수치',
+        onMouseDown:e => { if (e.target === e.currentTarget) setId(null); },
+        style:{position:'fixed',inset:0,zIndex:1000,background:'rgba(15,23,42,.5)',display:'flex',alignItems:'center',justifyContent:'center',padding:12}},
+      h('div',{className:'bg-white rounded-xl',style:{width:'100%',maxWidth:760,maxHeight:'94vh',display:'flex',flexDirection:'column',boxShadow:'0 20px 60px rgba(0,0,0,.3)'}},
+        h('div',{className:'flex items-start justify-between gap-2 border-b border-slate-200',style:{padding:'14px 12px 12px 20px'}},
+          h('div',{className:'min-w-0'},
+            h('p',{className:'text-base font-bold text-slate-800'}, s.name, h('span',{className:'text-xs font-normal text-slate-400 ml-2',style:{whiteSpace:'nowrap'}}, (idx+1) + ' / ' + order.length)),
+            h('div',{className:'flex flex-wrap items-center gap-3 mt-1'},
+              h('span',{className:'text-2xl font-extrabold text-slate-800'}, num(isRate ? s.value : last.v), h('span',{className:'text-sm font-medium text-slate-400 ml-1'}, unit)),
+              h('span',{className:'text-xs text-slate-400'}, last.label + (cum ? ' 누계' : '')),
+              chip('전월비', mom, d, suf), chip(cum ? '전년동기비' : '전년비', yoy, d, suf))),
+          h('div',{className:'flex items-center flex-shrink-0'}, navBtn('이전 지표','◀',()=>go(-1)), navBtn('다음 지표','▶',()=>go(1)), navBtn('닫기','✕',()=>setId(null)))),
+        h('div',{style:{overflowY:'auto',padding:'14px 20px 18px'}},
+          RC && h('div',{style:{width:'100%',height:260}},
+            h(RC.ResponsiveContainer,{width:'100%',height:'100%'},
+              h(RC.LineChart,{key:id,data:chartRows,margin:{top:8,right:16,left:0,bottom:0}},
+                h(RC.CartesianGrid,{strokeDasharray:'3 3',stroke:'#e2e8f0'}),
+                h(RC.XAxis,{dataKey:'월',tick:{fontSize:11},minTickGap:8}),
+                h(RC.YAxis,{domain:cum?[0,'auto']:['auto','auto'],tick:{fontSize:11},width:64,tickFormatter:v => isRate || isIndex ? String(Math.round(v*100)/100) : v.toLocaleString('ko-KR')}),
+                h(RC.Tooltip,{formatter:v => [num(v) + unit, cum ? '누계' : '수치']}),
+                h(RC.Line,{type:'linear',dataKey:'값',stroke:'#0C6CB4',strokeWidth:2.5,dot:{r:4},activeDot:{r:6},isAnimationActive:false})))),
+          h('table',{className:'w-full text-sm mt-3'},
+            h('thead',{className:'bg-slate-50 text-xs text-slate-500'}, h('tr',null,
+              h('th',{className:'px-3 py-2 text-left font-semibold'},'월'),
+              h('th',{className:'px-3 py-2 text-right font-semibold'}, cum ? '누계(연초부터)' : '수치'),
+              h('th',{className:'px-3 py-2 text-right font-semibold'}, cum ? '그 달 증가분' : '전월 대비'))),
+            h('tbody',null, rows.slice().reverse().map((r,i) => h('tr',{key:r.t,className:'border-b border-slate-100',style:i===0?{background:'#f0f7fc'}:undefined},
+              h('td',{className:'px-3 py-2 text-slate-600'}, r.label),
+              h('td',{className:'px-3 py-2 text-right font-semibold text-slate-800 tabular-nums'}, num(r.v) + unit),
+              h('td',{className:'px-3 py-2 text-right tabular-nums',style:{color:cum||r.diff===null?'#64748b':color(r.diff)}}, changeText(r))))))
+          ,
+          h('p',{className:'text-xs text-slate-400 mt-3'}, MARKET_DETAIL_NOTE[s.source] || '')
+        ))), document.body);
+  }
+
   function MarketStatsPanel() {
     const [stats, setStats] = React.useState({});
     const [loading, setLoading] = React.useState(true);
@@ -763,6 +862,7 @@ const Presentation = makeIcon([["path", {
       })();
     }, []);
 
+    const [openId, setOpenId] = React.useState(null);
     const available = MARKET_STAT_IDS.filter(id => stats[id]);
     if (loading) return React.createElement('div',{className:'mb-5 text-xs text-slate-400'},'시장 통계 불러오는 중...');
     if (available.length === 0) return null;
@@ -806,9 +906,9 @@ const Presentation = makeIcon([["path", {
           s.change !== null ? `${s.prevLabel} ${fmtChange(s.change)}%p` : '비교 데이터 없음'
         );
       } else if (isKosis && s.kind === 'cumulative') {
-        // 누계: 전년동기比 강조
+        // 누계: 전년동기비 강조
         changeEl = React.createElement('div',{className:'flex gap-2 text-xs'},
-          React.createElement('span',{className:changeColor(s.yoyPct)}, s.yoyPct!==null ? `전년동기比 ${fmtChange(s.yoyPct)}%` : '-')
+          React.createElement('span',{className:changeColor(s.yoyPct)}, s.yoyPct!==null ? `전년동기비 ${fmtChange(s.yoyPct)}%` : '-')
         );
       } else {
         // 시점값(미분양) 또는 부동산원 지수: 전월·전년比
@@ -817,7 +917,12 @@ const Presentation = makeIcon([["path", {
           React.createElement('span',{className:changeColor(s.yoyPct)}, s.yoyPct!==null ? `전년비 ${fmtChange(s.yoyPct)}%` : '-')
         );
       }
-      return React.createElement('div',{key:id,className:'bg-white border border-slate-200 rounded-lg p-3 flex items-center justify-between gap-2'+(dimmed?' opacity-60':'')},
+      const canOpen = s.series && s.series.length >= 2;
+      return React.createElement('div',{key:id,
+        role:canOpen?'button':undefined, tabIndex:canOpen?0:undefined, title:canOpen?'누르면 월별 수치를 볼 수 있습니다':undefined,
+        onClick:canOpen?()=>setOpenId(id):undefined,
+        onKeyDown:canOpen?(e=>{ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); setOpenId(id); } }):undefined,
+        className:'bg-white border border-slate-200 rounded-lg p-3 flex items-center justify-between gap-2'+(canOpen?' market-card':'')+(dimmed?' opacity-60':'')},
         React.createElement('div',{className:'min-w-0 flex-1'},
           React.createElement('p',{className:'text-xs text-slate-500 mb-1 truncate'}, s.name),
           valueEl,
@@ -832,7 +937,9 @@ const Presentation = makeIcon([["path", {
     };
 
     return React.createElement('div',{className:'bg-slate-50/70 border border-slate-100 rounded-xl p-4'},
-      React.createElement('h3',{className:'text-sm font-bold text-slate-700 mb-3 px-1'},'📊 주요 시장 지표'),
+      React.createElement('style',null,'.market-card{cursor:pointer;transition:border-color .15s,box-shadow .15s}.market-card:hover,.market-card:focus-visible{border-color:#0C6CB4;box-shadow:0 2px 10px rgba(12,108,180,.15);outline:none}'),
+      React.createElement('h3',{className:'text-sm font-bold text-slate-700 mb-3 px-1'},'📊 주요 시장 지표', React.createElement('span',{className:'text-xs font-normal text-slate-400 ml-2'},'카드를 누르면 월별 수치')),
+      openId && stats[openId] && React.createElement(MarketDetailModal,{ stats, id:openId, setId:setOpenId, order:MARKET_GROUPS.flatMap(g=>g.ids).filter(x=>stats[x] && stats[x].series && stats[x].series.length>=2) }),
       React.createElement('div',{className:'space-y-4'},
         MARKET_GROUPS.map(group => {
           const groupIds = group.ids.filter(id => stats[id]);
@@ -872,7 +979,7 @@ const Presentation = makeIcon([["path", {
     await Promise.all(Array.from({length: Math.min(limit, keys.length)}, worker));
     return out;
   }
-  const MARKET_TREND_NAMES = { base_rate:'기준금리', cd_rate:'CD금리(91일)', mortgage_rate:'주택담보대출 금리', jeonse_loan:'전세자금대출 금리', sale_index:'매매가격지수(전국)', jeonse_index:'전세가격지수(전국)', housing_permit:'주택건설 인허가실적', unsold_housing:'미분양현황', rent_volume:'아파트 전월세 거래량(4대 도시)' };
+  const MARKET_TREND_NAMES = { base_rate:'기준금리', cd_rate:'CD금리(91일)', mortgage_rate:'주택담보대출 금리', jeonse_loan:'전세자금대출 금리', sale_index:'매매가격지수(전국)', jeonse_index:'전세가격지수(전국)', housing_permit:'주택건설 인허가실적', unsold_housing:'미분양현황', rent_volume_kr:'아파트 전월세 거래량(전국)' };
   function fmtMarketVal(s) {
     if (!s || s.value == null) return '-';
     if (s.source === 'ecos') return s.value + '%';
