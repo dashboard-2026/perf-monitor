@@ -685,7 +685,7 @@ const Presentation = makeIcon([["path", {
   };
 
 
-  const MARKET_STAT_IDS = ['cd_rate','jeonse_index','jeonse_loan','sale_index','base_rate','mortgage_rate','housing_permit','unsold_housing','rent_volume_kr'];
+  const MARKET_STAT_IDS = ['cd_rate','jeonse_index','jeonse_loan','sale_index','base_rate','mortgage_rate','housing_permit','housing_start','housing_complete','unsold_housing','rent_volume_kr'];
   const MARKET_FIRST_ROW = 4; // 첫 줄에 항상 보이는 카드 수
   // 출처 약칭 표기
   const MARKET_SOURCE_LABEL = { ecos:'한은', reb:'부동산원', kosis:'KOSIS', molit:'국토부 실거래가' };
@@ -693,7 +693,7 @@ const Presentation = makeIcon([["path", {
   const MARKET_GROUPS = [
     { title:'금리 동향', ids:['base_rate','cd_rate','mortgage_rate','jeonse_loan'] },
     { title:'주택가격 동향', ids:['sale_index','jeonse_index'] },
-    { title:'주택공급 동향', ids:['housing_permit','unsold_housing'] },
+    { title:'주택공급 동향', ids:['housing_permit','housing_start','housing_complete','unsold_housing'] },
     { title:'전월세 거래 동향', ids:['rent_volume_kr'] },
   ];
 
@@ -979,7 +979,7 @@ const Presentation = makeIcon([["path", {
     await Promise.all(Array.from({length: Math.min(limit, keys.length)}, worker));
     return out;
   }
-  const MARKET_TREND_NAMES = { base_rate:'기준금리', cd_rate:'CD금리(91일)', mortgage_rate:'주택담보대출 금리', jeonse_loan:'전세자금대출 금리', sale_index:'매매가격지수(전국)', jeonse_index:'전세가격지수(전국)', housing_permit:'주택건설 인허가실적', unsold_housing:'미분양현황', rent_volume_kr:'아파트 전월세 거래량(전국)' };
+  const MARKET_TREND_NAMES = { base_rate:'기준금리', cd_rate:'CD금리(91일)', mortgage_rate:'주택담보대출 금리', jeonse_loan:'전세자금대출 금리', sale_index:'매매가격지수(전국)', jeonse_index:'전세가격지수(전국)', housing_permit:'주택건설 인허가실적(누계)', housing_start:'주택건설 착공실적(누계)', housing_complete:'주택건설 준공실적(누계)', unsold_housing:'미분양현황', rent_volume_kr:'아파트 전월세 거래량(전국)' };
   function fmtMarketVal(s) {
     if (!s || s.value == null) return '-';
     if (s.source === 'ecos') return s.value + '%';
